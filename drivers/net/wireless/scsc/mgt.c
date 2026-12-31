@@ -680,6 +680,7 @@ int slsi_start(struct slsi_dev *sdev)
 	sdev->collect_mib.enabled = true;
 #endif
 	slsi_update_supported_channels_regd_flags(sdev);
+	slsi_save_channel_flags(sdev);
 	SLSI_DBG2(sdev, SLSI_INIT_DEINIT, "---Driver started successfully---\n");
 	sdev->device_state = SLSI_DEVICE_STATE_STARTED;
 	memset(sdev->rtt_vif, -1, sizeof(sdev->rtt_vif));
@@ -3145,6 +3146,7 @@ void slsi_band_cfg_update(struct slsi_dev *sdev, int band)
 	}
 	wiphy_apply_custom_regulatory(sdev->wiphy, sdev->device_config.domain_info.regdomain);
 	slsi_update_supported_channels_regd_flags(sdev);
+	slsi_save_channel_flags(sdev);
 }
 
 int slsi_band_update(struct slsi_dev *sdev, int band)
@@ -5202,7 +5204,29 @@ void slsi_reset_channel_flags(struct slsi_dev *sdev)
 		for (i = 0; i < wiphy->bands[band]->n_channels; i++) {
 			chan = &wiphy->bands[band]->channels[i];
 			chan->flags = 0;
+			/* slsi_save_channel_flags() left the old country here */
+			chan->orig_flags = 0;
 		}
+	}
+}
+
+/* cfg80211 puts orig_flags back into flags each time the last interface
+ * disconnects (see restore_custom_reg_settings()). The rules of the current
+ * country would be lost until the country changes, so the driver no longer
+ * knew which channels are indoor only or DFS after the first disconnect.
+ * Call this whenever the flags have been set for a country.
+ */
+void slsi_save_channel_flags(struct slsi_dev *sdev)
+{
+	struct wiphy *wiphy = sdev->wiphy;
+	int band, i;
+
+	for (band = 0; band < ARRAY_SIZE(wiphy->bands); band++) {
+		if (!wiphy->bands[band])
+			continue;
+		for (i = 0; i < wiphy->bands[band]->n_channels; i++)
+			wiphy->bands[band]->channels[i].orig_flags =
+				wiphy->bands[band]->channels[i].flags;
 	}
 }
 
@@ -5486,6 +5510,13 @@ int slsi_check_if_non_indoor_non_dfs_channel(struct slsi_dev *sdev, int freq)
 	return 1;
 }
 
+bool slsi_is_indoor_only_channel(struct slsi_dev *sdev, int freq)
+{
+	struct ieee80211_channel *channel = ieee80211_get_channel(sdev->wiphy, freq);
+
+	return channel && (channel->flags & IEEE80211_CHAN_INDOOR_ONLY);
+}
+
 int slsi_get_mhs_ws_chan_vsdb(struct wiphy *wiphy, struct net_device *dev,
 			      struct cfg80211_ap_settings *settings,
 			      struct slsi_dev *sdev, int *wifi_sharing_channel_switched)
@@ -5494,8 +5525,11 @@ int slsi_get_mhs_ws_chan_vsdb(struct wiphy *wiphy, struct net_device *dev,
 	struct netdev_vif *ndev_sta_vif  = netdev_priv(sta_dev);
 	int sta_frequency = ndev_sta_vif->chan->center_freq;
 
-	if (!slsi_check_if_non_indoor_non_dfs_channel(sdev, sta_frequency))
-		return 1; /*AP cannot start on indoor/DFS channel so we will reject request from the host*/
+	/* The firmware refuses an AP on an indoor only channel, and an AP on
+	 * another channel than the station's. On a DFS channel it decides itself.
+	 */
+	if (slsi_is_indoor_only_channel(sdev, sta_frequency))
+		return 1;
 
 	if ((settings->chandef.chan->center_freq) != (sta_frequency)) {
 		*wifi_sharing_channel_switched = 1;
@@ -5816,6 +5850,7 @@ int slsi_set_country_update_regd(struct slsi_dev *sdev, const char *alpha2_code,
 		slsi_reset_channel_flags(sdev);
 		wiphy_apply_custom_regulatory(sdev->wiphy, sdev->device_config.domain_info.regdomain);
 		slsi_update_supported_channels_regd_flags(sdev);
+		slsi_save_channel_flags(sdev);
 	}
 
 exit:
