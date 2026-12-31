@@ -529,6 +529,7 @@ int slsi_read_enhanced_arp_rx_count_by_lower_mac(struct slsi_dev *sdev, struct n
 void slsi_fill_enhanced_arp_out_of_order_drop_counter(struct netdev_vif *ndev_vif,
 						      struct sk_buff *skb);
 #endif
+void slsi_save_channel_flags(struct slsi_dev *sdev);
 void slsi_modify_ies_on_channel_switch(struct net_device *dev, struct cfg80211_ap_settings *settings,
 				       u8 *ds_params_ie, u8 *ht_operation_ie, struct ieee80211_mgmt  *mgmt,
 				       u16 beacon_ie_head_len);
@@ -536,6 +537,7 @@ void slsi_modify_ies_on_channel_switch(struct net_device *dev, struct cfg80211_a
 bool slsi_if_valid_wifi_sharing_channel(struct slsi_dev *sdev, int freq);
 void slsi_extract_valid_wifi_sharing_channels(struct slsi_dev *sdev);
 int slsi_check_if_non_indoor_non_dfs_channel(struct slsi_dev *sdev, int freq);
+bool slsi_is_indoor_only_channel(struct slsi_dev *sdev, int freq);
 int slsi_get_mhs_ws_chan_vsdb(struct wiphy *wiphy, struct net_device *dev,
 			      struct cfg80211_ap_settings *settings,
 			      struct slsi_dev *sdev, int *wifi_sharing_channel_switched);

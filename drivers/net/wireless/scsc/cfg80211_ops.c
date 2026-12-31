@@ -819,6 +819,61 @@ void slsi_save_connection_params(struct slsi_dev *sdev, struct net_device *dev,
 }
 #endif
 
+#if defined(CONFIG_SCSC_WLAN_WIFI_SHARING) && defined(CONFIG_SCSC_WLAN_SINGLE_ANTENNA)
+/* With one radio the hotspot has to follow the station to its channel. It isn't
+ * allowed on an indoor only channel, so keep the station away from those as long
+ * as the hotspot is on.
+ */
+static bool slsi_channel_blocked_by_mhs(struct slsi_dev *sdev, struct net_device *dev,
+					struct ieee80211_channel *channel)
+{
+	struct netdev_vif *ndev_vif = netdev_priv(dev);
+	struct net_device *ap_dev = slsi_get_netdev(sdev, SLSI_NET_INDEX_P2PX_SWLAN);
+	struct netdev_vif *ndev_ap_vif;
+
+	if (!channel || !ap_dev || !SLSI_IS_VIF_INDEX_WLAN(ndev_vif))
+		return false;
+
+	ndev_ap_vif = netdev_priv(ap_dev);
+	if (!SLSI_IS_VIF_INDEX_MHS(sdev, ndev_ap_vif) || !ndev_ap_vif->activated ||
+	    ndev_ap_vif->vif_type != FAPI_VIFTYPE_AP)
+		return false;
+
+	if (!slsi_is_indoor_only_channel(sdev, channel->center_freq))
+		return false;
+
+	SLSI_NET_INFO(dev, "Hotspot is on, not connecting on indoor only frequency %d\n",
+		      channel->center_freq);
+	return true;
+}
+
+/* Same steps as slsi_disconnect(), for a caller that holds the station's vif_mutex */
+static int slsi_disconnect_sta_for_mhs(struct slsi_dev *sdev, struct net_device *dev)
+{
+	struct netdev_vif *ndev_vif = netdev_priv(dev);
+	struct slsi_peer  *peer = ndev_vif->peer_sta_record[SLSI_STA_PEER_QUEUESET];
+
+	WARN_ON(!SLSI_MUTEX_IS_LOCKED(ndev_vif->vif_mutex));
+
+	if (!peer)
+		return -EINVAL;
+
+	SLSI_NET_INFO(dev, "Hotspot not allowed on station frequency %d, disconnecting the station\n",
+		      ndev_vif->chan->center_freq);
+
+	slsi_reset_throughput_stats(dev);
+	ndev_vif->sta.vif_status = SLSI_VIF_STATUS_DISCONNECTING;
+	netif_carrier_off(dev);
+	if (peer->valid)
+		slsi_ps_port_control(sdev, dev, peer, SLSI_STA_CONN_STATE_DISCONNECTED);
+
+	if (slsi_mlme_disconnect(sdev, dev, peer->address, WLAN_REASON_DEAUTH_LEAVING, true) != 0)
+		SLSI_NET_ERR(dev, "Disconnection returned with failure\n");
+	/* Even if we fail to disconnect cleanly, tidy up. */
+	return slsi_handle_disconnect(sdev, dev, peer->address, 0, NULL, 0);
+}
+#endif
+
 int slsi_connect(struct wiphy *wiphy, struct net_device *dev,
 		 struct cfg80211_connect_params *sme)
 {
@@ -963,6 +1018,10 @@ int slsi_connect(struct wiphy *wiphy, struct net_device *dev,
 					SLSI_NET_ERR(dev, "Roaming has been rejected, as sme->channel is null\n");
 					goto exit_with_error;
 				}
+#if defined(CONFIG_SCSC_WLAN_WIFI_SHARING) && defined(CONFIG_SCSC_WLAN_SINGLE_ANTENNA)
+				if (slsi_channel_blocked_by_mhs(sdev, dev, sme->channel))
+					goto exit_with_error;
+#endif
 				r = slsi_mlme_roam(sdev, dev, sme->bssid, sme->channel->center_freq);
 				if (r) {
 					SLSI_NET_ERR(dev, "Failed to roam : %d\n", r);
@@ -1114,6 +1173,14 @@ int slsi_connect(struct wiphy *wiphy, struct net_device *dev,
 		channel = ndev_vif->sta.sta_bss->channel;
 		bssid = ndev_vif->sta.sta_bss->bssid;
 	}
+
+#if defined(CONFIG_SCSC_WLAN_WIFI_SHARING) && defined(CONFIG_SCSC_WLAN_SINGLE_ANTENNA)
+	if (slsi_channel_blocked_by_mhs(sdev, dev, channel)) {
+		/*Set previous status in case of failure */
+		ndev_vif->vif_type = prev_vif_type;
+		goto exit_with_bss;
+	}
+#endif
 
 	ndev_vif->channel_type = NL80211_CHAN_NO_HT;
 	ndev_vif->chan = channel;
@@ -2239,6 +2306,13 @@ int slsi_start_ap(struct wiphy *wiphy, struct net_device *dev,
 									    &wifi_sharing_channel_switched);
 #endif
 				skip_indoor_check_for_wifi_sharing = 1;
+#ifdef CONFIG_SCSC_WLAN_SINGLE_ANTENNA
+				if (invalid_channel && slsi_disconnect_sta_for_mhs(sdev, wlan_dev) == 0) {
+					/* From here on it is a hotspot without a station */
+					invalid_channel = 0;
+					skip_indoor_check_for_wifi_sharing = 0;
+				}
+#endif
 				if (invalid_channel) {
 					SLSI_NET_ERR(dev, "Rejecting AP start req at host (invalid channel)\n");
 					SLSI_MUTEX_UNLOCK(ndev_sta_vif->vif_mutex);
